@@ -10,7 +10,7 @@ but works with any public repository that publishes GitHub releases.
 
 ## Requirements
 
-- `bash` 4 or later, `awk`, and GNU `date`
+- A POSIX `sh` and `awk`
 - [`jq`](https://jqlang.org/)
 - Either the [GitHub CLI](https://cli.github.com/) (`gh`), logged in, or `curl`
 
