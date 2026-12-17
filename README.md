@@ -21,7 +21,7 @@ for occasional use: each run needs one request per 100 releases.
 ## Usage
 
 ```
-./release-lifespans.sh [--csv | --chart] [owner/repo]
+./release-lifespans.sh [--csv | --chart [--log | --linear]] [owner/repo]
 ```
 
 | Option        | What it does                                                         |
@@ -29,10 +29,13 @@ for occasional use: each run needs one request per 100 releases.
 | *(none)*      | Prints a table of releases, then the summary.                        |
 | `--csv`       | Prints the releases as CSV, with no summary.                         |
 | `--chart`     | Prints a bar chart of lifespans in place of the table, then the summary. |
+| `--log`       | With `--chart`, always uses a log scale.                             |
+| `--linear`    | With `--chart`, always uses a linear scale.                          |
 | `-h`, `--help`| Shows usage.                                                         |
 | `owner/repo`  | The repository to report on. Defaults to `TrunkRecorder/trunk-recorder-pro`. |
 
-`--csv` and `--chart` can't be used together. An unknown option or a bad
+`--csv` and `--chart` can't be used together, nor can `--log` and `--linear`,
+which both need `--chart`. An unknown option or a bad
 combination exits with code 2; a repository with no releases exits with code 1.
 
 ## Output
@@ -86,9 +89,37 @@ produced" line, so the file stays plain CSV. Save it with
   the table for the rest.
 - The chart fits the terminal width. Set `COLUMNS` to change it, e.g.
   `COLUMNS=120 ./release-lifespans.sh --chart`.
-- The axis is ticked in whole days (24 h, 48 h, ...), spaced further apart on
-  narrow terminals.
+- On a linear scale, the axis is ticked in whole days (24 h, 48 h, ...), spaced
+  further apart on narrow terminals.
 - It needs a terminal and font that show Unicode block characters.
+
+#### Log scale
+
+The chart switches to a log scale when the longest lifespan is at least 10 hours
+and more than 20 times the median completed lifespan. On a linear scale, a
+lifespan that long would squash most of the other bars. Use `--log` or
+`--linear` to choose the scale yourself.
+
+```
+Release lifespans in hours, log scale (█ completed, ░ latest, still current)
+
+jq-1.5rc1 │█████████████████████████████████████████████▋
+jq-1.5rc2 │██████████████████████████████▍
+ ...
+   jq-1.6 │█████████████████████████████████████████████████████████ 41589.2 h (longest)
+ ...
+ jq-1.8.1 │████████████████████████████████████████████████▌
+ jq-1.8.2 │░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ 4309.2 h (latest, still current)
+          └┼───┬─┬┬─┬┬┬┼───┬─┬─┬┬┬┬┬┼──┬──┬┬┬┬┬┬┼───┬─┬┬─┬┬┬┼───┬─┬─┬┬
+           1h          10h          100h        1000h       10000h
+```
+
+- The heading says "log scale", and the ticks are unevenly spaced: `┼` marks each
+  power of ten and `┬` the multiples in between (2 to 9 times, or just 2 and 5
+  times, or none, depending on the room).
+- Bar lengths aren't proportional: a bar twice as long is much more than twice
+  the lifespan.
+- The axis starts at 1 hour. Anything shorter is drawn as a sliver.
 
 ## How lifespans are worked out
 
