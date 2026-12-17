@@ -103,15 +103,15 @@ lifespan that long would squash most of the other bars. Use `--log` or
 ```
 Release lifespans in hours, log scale (█ completed, ░ latest, still current)
 
-jq-1.5rc1 │█████████████████████████████████████████████▋
-jq-1.5rc2 │██████████████████████████████▍
+jq-1.5rc1 │███████████████████████████████████████████████▊
+jq-1.5rc2 │███████████████████████████████████▎
  ...
-   jq-1.6 │█████████████████████████████████████████████████████████ 41589.2 h (longest)
+   jq-1.6 │█████████████████████████████████████████████████████████▏ 41589.2 h (longest)
  ...
- jq-1.8.1 │████████████████████████████████████████████████▌
- jq-1.8.2 │░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ 4309.2 h (latest, still current)
-          └┼───┬─┬┬─┬┬┬┼───┬─┬─┬┬┬┬┬┼──┬──┬┬┬┬┬┬┼───┬─┬┬─┬┬┬┼───┬─┬─┬┬
-           1h          10h          100h        1000h       10000h
+ jq-1.8.1 │██████████████████████████████████████████████████▏
+ jq-1.8.2 │░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ 4309.4 h (latest, still current)
+          └┼──┬─┬┬┬┬┬┼──┬─┬┬┬┬┬┼──┬─┬┬┬┬┬┬┼──┬┬─┬┬┬┬┼──┬─┬┬┬┬┬┼──┬─┬┬┬
+           0.1h      1h        10h        100h      1000h     10000h
 ```
 
 - The heading says "log scale", and the ticks are unevenly spaced: `┼` marks each
@@ -119,7 +119,8 @@ jq-1.5rc2 │██████████████████████�
   times, or none, depending on the room).
 - Bar lengths aren't proportional: a bar twice as long is much more than twice
   the lifespan.
-- The axis starts at 1 hour. Anything shorter is drawn as a sliver.
+- The axis starts at 1 hour, or at 0.1 hours if any completed lifespan is under an
+  hour. Anything shorter than that is drawn as a sliver.
 
 ## How lifespans are worked out
 

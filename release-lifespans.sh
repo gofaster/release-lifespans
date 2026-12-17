@@ -107,10 +107,26 @@ draw_chart() {
     -v mini="$mini" -v maxi="$maxi" '
     function rep(c, k,   s) { s = ""; while (k-- > 0) s = s c; return s }
     function log10(x) { return log(x) / log(10) }
-    # Distance along the axis, in cells. The log axis starts at 1 hour.
+    # Distance along the axis, in cells. The log axis starts at lo hours.
     function pos(h) {
-      if (islog) return h > 1 ? log10(h) * decade : 0
-      return h / maxh * width
+      if (islog) return h > lo ? log10(h / lo) * decade : 0
+      return h / top * width
+    }
+    # Set the scale for the current width, rounding its top up to a tick, and
+    # report whether every annotated bar then fits in the terminal.
+    function fits(   i) {
+      if (islog) {
+        step = 1; while (step * 10 <= maxh) step *= 10
+        top = (int(maxh / step) + 1) * step       # 1-9 times a power of 10
+        if (top < 10) top = 10
+        decade = width / log10(top / lo)          # cells per power of 10
+      } else {
+        step = 24; while (maxh / step > width / 8) step += 24   # tick every N days
+        top = (int(maxh / step) + 1) * step
+      }
+      for (i = 1; i <= NR; i++)
+        if (note[i] && lw + 2 + int(pos(h[i])) + 1 + length(note[i]) > cols) return 0
+      return 1
     }
     # Mark hour t on the axis, with a label under it unless lab is empty.
     function tick(t, mark, lab,   x) {
@@ -143,44 +159,36 @@ draw_chart() {
     }
     END {
       split("▏ ▎ ▍ ▌ ▋ ▊ ▉", part, " ")
-      width = cols - lw - 3 - 30                  # room for the longest annotation
-      if (width < 20) width = 20
+      for (i = 1; i <= NR; i++) {
+        s = ""
+        if (i == maxi) s = "longest"
+        if (i == mini) s = "shortest"
+        if (latest[i]) s = (s ? s ", " : "") "latest, still current"
+        if (s) note[i] = sprintf(" %.1f h (%s)", h[i], s)
+      }
       islog = (scale == "log")
       if (scale == "" && nd > 0 && maxh >= 10) islog = (maxh > 20 * median(done, nd))
-      if (islog) {
-        step = 1; while (step * 10 <= maxh) step *= 10
-        maxh = (int(maxh / step) + 1) * step      # round up to 1-9 times a power of 10
-        if (maxh < 10) maxh = 10
-        decade = width / log10(maxh)              # cells per power of 10
-      } else {
-        step = 24; while (maxh / step > width / 8) step += 24   # tick every N days
-        maxh = (int(maxh / step) + 1) * step      # round the scale up to a tick
-      }
+      lo = (mini > 0 && h[mini] < 1) ? 0.1 : 1    # start of the log axis, in hours
+      width = cols - lw - 3 - 30                  # room for most annotations
+      if (width < 20) width = 20
+      while (!fits() && width > 20) width--
 
       printf "Release lifespans in hours%s (█ completed, ░ latest, still current)\n\n", (islog ? ", log scale" : "")
-      for (i = 1; i <= NR; i++) {
-        note = ""
-        if (i == maxi) note = "longest"
-        if (i == mini) note = "shortest"
-        if (latest[i]) note = (note ? note ", " : "") "latest, still current"
-        b = bar(h[i], 1, latest[i])
-        printf "%" lw "s │%s", tag[i], b
-        if (note) printf " %.1f h (%s)", h[i], note
-        printf "\n"
-      }
+      for (i = 1; i <= NR; i++)
+        printf "%" lw "s │%s%s\n", tag[i], bar(h[i], 1, latest[i]), note[i]
       # Axis: a rule with ticks, then labels in hours under each tick. Built
       # cell by cell, since some awks count bytes, not characters, in substr().
       for (x = 0; x <= width; x++) cell[x] = "─"
       labels = rep(" ", width + 8)              # ASCII only, so substr is safe
       if (islog) {
         # Label the powers of 10 that fit; tick between them as room allows.
-        for (t = 1; t <= maxh; t *= 10) {
+        for (t = lo; t <= top; t *= 10) {
           tick(t, "┼", int(pos(t) + 0.5) >= free ? t "h" : "")
-          for (k = 2; k <= 9 && t * k <= maxh; k++)
+          for (k = 2; k <= 9 && t * k <= top; k++)
             if (decade >= 10 || (decade >= 5 && (k == 2 || k == 5))) tick(t * k, "┬", "")
         }
       } else
-        for (t = 0; t <= maxh; t += step) tick(t, "┬", t "h")
+        for (t = 0; t <= top; t += step) tick(t, "┬", t "h")
       axis = ""; for (x = 0; x <= width; x++) axis = axis cell[x]
       printf "%" lw "s └%s\n", "", axis
       printf "%" lw "s  %s\n", "", labels
