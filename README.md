@@ -1,42 +1,87 @@
 # release-lifespans.sh
 
-Lists every release of a GitHub repository with its release date and its
-**lifespan**: how many hours it was the latest release before the next one came
-out. It then prints a summary with the release count and the shortest, longest
-and average lifespans.
+Lists every release of a repository with its release date and its **lifespan**:
+how many hours it was the latest release before the next one came out. It then
+prints a summary with the release count and the shortest, longest and average
+lifespans.
 
-It defaults to [TrunkRecorder/trunk-recorder-pro](https://github.com/TrunkRecorder/trunk-recorder-pro),
-but works with any public repository that publishes GitHub releases.
+It works with any public repository that publishes releases on GitHub, GitLab,
+Gitea or Forgejo (such as Codeberg), including self-hosted GitLab, Gitea and
+Forgejo. With `--tags`, it works with any git repository, using tags in place of
+releases. It defaults to
+[TrunkRecorder/trunk-recorder-pro](https://github.com/TrunkRecorder/trunk-recorder-pro).
 
 ## Requirements
 
-- A POSIX `sh` and `awk`
-- [`jq`](https://jqlang.org/)
-- Either the [GitHub CLI](https://cli.github.com/) (`gh`), logged in, or `curl`
+A POSIX `sh` and `awk`, [`jq`](https://jqlang.org/), and:
 
-If `gh` is installed and logged in, the script uses it. Otherwise it uses `curl`
-without logging in, which GitHub limits to 60 requests an hour. That's enough
-for occasional use: each run needs one request per 100 releases.
+| To read                            | You also need                                                  |
+|------------------------------------|----------------------------------------------------------------|
+| GitHub releases                    | The [GitHub CLI](https://cli.github.com/) (`gh`), logged in, or `curl` |
+| GitLab, Gitea or Forgejo releases  | `curl`                                                         |
+| Git tags (`--tags`)                | `git`. If the repository is remote, git 2.29 or later and `mktemp` |
+
+No login is needed. For GitHub, the script uses `gh` if it's installed and logged
+in. Otherwise it uses `curl` without logging in, which GitHub limits to 60
+requests an hour. That's enough for occasional use: each run needs one request
+per 100 releases, plus one.
 
 ## Usage
 
 ```
-./release-lifespans.sh [--csv | --chart [--log | --linear]] [owner/repo]
+./release-lifespans.sh [--csv | --chart [--log | --linear]]
+                       [--tags [--match GLOB]] [owner/repo | URL | path]
 ```
 
-| Option        | What it does                                                         |
-|---------------|----------------------------------------------------------------------|
-| *(none)*      | Prints a table of releases, then the summary.                        |
-| `--csv`       | Prints the releases as CSV, with no summary.                         |
-| `--chart`     | Prints a bar chart of lifespans in place of the table, then the summary. |
-| `--log`       | With `--chart`, always uses a log scale.                             |
-| `--linear`    | With `--chart`, always uses a linear scale.                          |
-| `-h`, `--help`| Shows usage.                                                         |
-| `owner/repo`  | The repository to report on. Defaults to `TrunkRecorder/trunk-recorder-pro`. |
+| Option         | What it does                                                         |
+|----------------|----------------------------------------------------------------------|
+| *(none)*       | Prints a table of releases, then the summary.                        |
+| `--csv`        | Prints the releases as CSV, with no summary.                         |
+| `--chart`      | Prints a bar chart of lifespans in place of the table, then the summary. |
+| `--log`        | With `--chart`, always uses a log scale.                             |
+| `--linear`     | With `--chart`, always uses a linear scale.                          |
+| `--tags`       | Uses git tags in place of published releases. See [Git tags](#git-tags). |
+| `--match GLOB` | With `--tags`, counts only the tags that match the pattern.          |
+| `-h`, `--help` | Shows usage.                                                         |
+| `owner/repo`   | A GitHub repository. Defaults to `TrunkRecorder/trunk-recorder-pro`. |
+| `URL`          | A repository on any host: `https://host/path`, `ssh://git@host/path` or `git@host:path`. |
+| `path`         | With `--tags`, a local repository: `.`, or a path starting with `/`, `./` or `../`. |
+
+```sh
+./release-lifespans.sh jqlang/jq
+./release-lifespans.sh https://gitlab.com/gitlab-org/cli
+./release-lifespans.sh --chart https://codeberg.org/forgejo/forgejo
+./release-lifespans.sh --tags https://git.sr.ht/~sircmpwn/scdoc
+./release-lifespans.sh --tags --match 'v2.*' .
+```
 
 `--csv` and `--chart` can't be used together, nor can `--log` and `--linear`,
-which both need `--chart`. An unknown option or a bad
-combination exits with code 2; a repository with no releases exits with code 1.
+which both need `--chart`. `--match` needs `--tags`. An unknown option, a bad
+combination or an invalid repository name exits with code 2. A repository that
+can't be read, or that has no releases, exits with code 1.
+
+### Git tags
+
+Git itself has no releases, only tags. Use `--tags` for hosts without a supported
+releases API (such as kernel.org, SourceHut or Bitbucket), for local repositories,
+and for projects that tag versions but don't publish releases. The script never
+switches to tags by itself.
+
+- By default, only tags that look like versions count: those with two numbers
+  joined by `.` or `_` (`1.2`, `jq-1.5rc1`, `GIMP_3_2_8`), or starting with `v` and
+  a number (`v255`). The script says how many it skipped.
+- `--match` replaces that rule with your own pattern. Quote it, so that the shell
+  doesn't expand it. `--match '*'` counts every tag.
+- The date is when an annotated tag was made, or the commit's date for a
+  lightweight tag. Either can be earlier than when the version was published.
+- Two tags on the same commit can have the same date, which gives a lifespan of 0
+  hours.
+- Remote tags are fetched to a temporary directory (in `TMPDIR`, or else `/tmp`),
+  which is deleted on exit. It's usually under 2 MB. Hosts that don't support
+  partial clone, such as kernel.org, send the tagged files too: all of git's own
+  tags there take about 56 MB and 2 minutes. A narrower `--match` fetches less.
+
+Without `--tags`, the script writes nothing to disk.
 
 ## Output
 
@@ -51,6 +96,7 @@ v0.1.1      2026-10-03 02:33                15.9
 v0.6.5      2026-12-05 16:19                50.5  (latest, still current)
 
 Summary for TrunkRecorder/trunk-recorder-pro
+  Source:             GitHub releases
   Report produced:    2026-12-07 14:05:12 UTC
   Total releases:     50
   Shortest lifespan:  v0.1.6 (0.2 hours)
@@ -124,8 +170,10 @@ jq-1.5rc2 │██████████████████████�
 
 ## How lifespans are worked out
 
-- Releases are sorted by their **publish date** (`published_at`), not by
-  version number. Draft releases are skipped; pre-releases are included.
+- Releases are sorted by their **publish date** (`published_at`, or `released_at`
+  on GitLab), not by version number. Draft releases and GitLab's upcoming releases
+  are skipped; pre-releases are included. With `--tags`, the
+  [tag's date](#git-tags) is used instead.
 - A release's lifespan is the time from its publish date to the next release's
   publish date, in hours to one decimal place.
 - The **latest release** has no next release yet, so its lifespan is measured
