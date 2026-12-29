@@ -20,7 +20,8 @@
 # need curl. --tags needs git, not gh or curl.
 set -eu
 
-usage() { sed -n '2,21s/^# \{0,1\}//p' "$0"; }
+# Print the comment at the top of this file.
+usage() { sed -n '1d; /^#/!q; s/^# \{0,1\}//p' "$0"; }
 
 nl='
 '
@@ -39,7 +40,7 @@ CHART=0
 SCALE=""   # empty: chosen from the data
 TAGS=0
 MATCH=""   # empty: tags that look like versions
-REPO=""
+REPO=TrunkRecorder/trunk-recorder-pro
 have_repo=0
 while [ $# -gt 0 ]; do
   case $1 in
@@ -61,36 +62,28 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-[ "$have_repo" -eq 1 ] || REPO=TrunkRecorder/trunk-recorder-pro
 [ "$CSV" -eq 1 ] && [ "$CHART" -eq 1 ] && bad_usage "--csv and --chart can't be used together"
 [ "$CHART" -eq 0 ] && [ -n "$SCALE" ] && bad_usage "--log and --linear need --chart"
 [ "$TAGS" -eq 0 ] && [ -n "$MATCH" ] && bad_usage "--match needs --tags"
 
-# Whether $1 is safe to use as a remote repo: a strict allowlist, so that nothing
-# in it can be special to the shell, curl, git, ssh or the terminal. Runs in a
-# subshell, so that the locale (which affects ranges like A-Z) is only set here.
+# Whether $1 is safe to use as a remote repo, given the host (with any user and
+# port) and path it was split into: a strict allowlist, so that nothing in it can
+# be special to the shell, curl, git, ssh or the terminal. Runs in a subshell, so
+# that the locale (which affects ranges like A-Z) is only set here.
 valid_remote() (
   LC_ALL=C
   export LC_ALL
   [ "${#1}" -le 512 ] || exit 1
-  case $1 in
-    ""|-*|*::*|*[!A-Za-z0-9._~/:@+-]*) exit 1 ;;
-    https://*/*|http://*/*|ssh://*/*|git://*/*) rest=${1#*://}; host=${rest%%/*} path=${rest#*/} ;;
-    *://*) exit 1 ;;
-    *@*:*) host=${1%%:*} path=${1#*:}; path=${path#/} ;;
-    */*/*|*[:@~+]*) exit 1 ;;
-    */*) host=github.com path=$1 ;;
-    *) exit 1 ;;
-  esac
-  case $host in *:*@*|*@*@*|*/*) exit 1 ;; esac        # no passwords
-  case ${host#*@} in ""|[!A-Za-z0-9]*) exit 1 ;; esac  # no options for ssh
-  case $host in -*|@*) exit 1 ;; esac
-  case /$path/ in *//*|*/./*|*/../*) exit 1 ;; esac
+  case $1 in ""|-*|*::*|*[!A-Za-z0-9._~/:@+-]*) exit 1 ;; esac
+  case $2 in -*|@*|*:*@*|*@*@*|*/*) exit 1 ;; esac    # no passwords
+  case ${2#*@} in ""|[!A-Za-z0-9]*) exit 1 ;; esac    # no options for ssh
+  case /$3/ in *//*|*/./*|*/../*) exit 1 ;; esac
 )
 
 # Work out where the repo is. Sets LOCAL to its directory, or GITHUB to its
-# owner/repo, or API to its host's base URL and RPATH to its path there.
-LOCAL="" GITHUB="" API="" RPATH=""
+# owner/repo, or API to its host's base URL and RPATH to its path there. For any
+# remote repo, sets GIT_URL to what git should fetch from.
+LOCAL="" GITHUB="" API="" RPATH="" GIT_URL=""
 case $REPO in
   .|..|./*|../*|/*) LOCAL=$REPO ;;
   file:///*) LOCAL=${REPO#file://} ;;
@@ -100,32 +93,29 @@ if [ -n "$LOCAL" ]; then
   [ -d "$LOCAL" ] || die "No such directory: $LOCAL"
 else
   REPO=${REPO%/}
-  valid_remote "$REPO" ||
-    bad_usage "Invalid repo: expected owner/repo, a git URL, or (with --tags) a local path"
-  scheme=https
+  scheme=https host=""   # an unknown form leaves host empty, which is invalid
   case $REPO in
-    *://*)
-      rest=${REPO#*://}
-      host=${rest%%/*} RPATH=${rest#*/}
-      host=${host#*@}
-      case $REPO in
-        http://*) scheme=http ;;
-        ssh://*|git://*) host=${host%%:*} ;;   # the port isn't the web server's
-      esac ;;
-    *@*:*)
-      host=${REPO%%:*} RPATH=${REPO#*:}
-      host=${host#*@} RPATH=${RPATH#/} ;;
-    *) host=github.com RPATH=$REPO ;;
+    https://*/*|http://*/*|ssh://*/*|git://*/*)
+      scheme=${REPO%%://*} rest=${REPO#*://}
+      host=${rest%%/*} RPATH=${rest#*/} ;;
+    *://*) ;;
+    *@*:*) host=${REPO%%:*} RPATH=${REPO#*:}; RPATH=${RPATH#/} ;;
+    */*/*|*[:@~+]*) ;;
+    */*) host=github.com RPATH=$REPO ;;
   esac
-  RPATH=${RPATH%.git}
+  valid_remote "$REPO" "$host" "$RPATH" ||
+    bad_usage "Invalid repo: expected owner/repo, a git URL, or (with --tags) a local path"
+  GIT_URL=$REPO
+  host=${host#*@} RPATH=${RPATH%.git}
+  case $scheme in ssh|git) scheme=https host=${host%%:*} ;; esac   # the port isn't the web server's
   host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
   case $host in
     github.com|www.github.com)
       case $RPATH in
-        */*/*|/*|*/) bad_usage "Invalid repo: a GitHub URL should end in owner/repo" ;;
-        */*) GITHUB=$RPATH REPO=$RPATH ;;
-        *) bad_usage "Invalid repo: a GitHub URL should end in owner/repo" ;;
-      esac ;;
+        */*/*|/*|*/) ;;
+        */*) GITHUB=$RPATH REPO=$RPATH GIT_URL=https://github.com/$RPATH ;;
+      esac
+      [ -n "$GITHUB" ] || bad_usage "Invalid repo: a GitHub URL should end in owner/repo" ;;
     *) API=$scheme://$host ;;
   esac
 fi
@@ -135,21 +125,21 @@ fi
 # published_at. Drafts and GitLab's upcoming releases are left out. Dates may have
 # fractions of a second and a UTC offset. Control characters in tags are dropped.
 JQ_ROWS='
-  def epoch:
-    capture("^(?<t>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8})([.][0-9]+)?(Z|(?<s>[+-])(?<h>[0-9]{2}):?(?<m>[0-9]{2}))$")
-    | (.t + "Z" | fromdateiso8601)
-      - (if .s then (.s + "1" | ltrimstr("+") | tonumber) * ((.h | tonumber) * 3600 + (.m | tonumber) * 60) else 0 end);
   def row($epoch; $tag):
     ($tag | explode | map(select(. >= 32 and (. < 127 or . > 159))) | implode) as $t
     | select($t != "")
     | "\($epoch)\t\($t)\t\($epoch | todateiso8601)";'
 JQ_RELEASES=$JQ_ROWS'
+  def epoch:
+    capture("^(?<t>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8})([.][0-9]+)?(Z|(?<s>[+-])(?<h>[0-9]{2}):?(?<m>[0-9]{2}))$")
+    | (.t + "Z" | fromdateiso8601)
+      - (if .s then (if .s == "-" then -1 else 1 end) * ((.h | tonumber) * 3600 + (.m | tonumber) * 60) else 0 end);
   .[] | objects | select((.draft or .upcoming_release) | not)
   | (.tag_name | strings) as $tag
-  | (.released_at // .published_at | strings | try epoch catch empty) as $epoch
+  | (.released_at // .published_at | epoch?) as $epoch
   | row($epoch; $tag)'
 JQ_TAGS=$JQ_ROWS'
-  split("\t") | (.[0] | tonumber? // empty) as $epoch | row($epoch; .[1])'
+  split("\t") | (.[0] | tonumber?) as $epoch | row($epoch; .[1])'
 
 # Fetch URL $1, setting BODY and CODE (the HTTP status).
 http_get() {
@@ -271,13 +261,9 @@ fetch_tags() {
     need mktemp "--tags with a remote repo"
     # git fetch --stdin needs git 2.29.
     version=$(git --version)
-    printf '%s\n' "$version" | awk '{
-      split($3, v, ".")
-      exit !(v[1] + 0 > 2 || (v[1] + 0 == 2 && v[2] + 0 >= 29))
-    }' || die "--tags with a remote repo needs git 2.29 or later; this is $version"
-    url=$REPO
-    [ -z "$GITHUB" ] || url=https://github.com/$GITHUB
-    list=$(git ls-remote --tags --refs -- "$url") || die "Couldn't list the tags of $REPO"
+    printf '%s\n' "$version" | awk '{ split($3, v, "."); exit (v[1] * 1000 + v[2] < 2029) }' ||
+      die "--tags with a remote repo needs git 2.29 or later; this is $version"
+    list=$(git ls-remote --tags --refs -- "$GIT_URL") || die "Couldn't list the tags of $REPO"
     # Keep only names that git allows, as they're about to be used in refspecs.
     list=$(printf '%s\n' "$list" | awk -F'\t' -v OFS='\t' '
       sub(/^refs\/tags\//, "", $2) && $2 !~ /[[:cntrl:] ~^:?*\\[]/ { print $1, $2 }')
@@ -298,7 +284,7 @@ fetch_tags() {
     # git's messages are only shown if it fails, as it warns if the host can't.
     log=$(printf '%s\n' "$list" | awk -F'\t' '{ print "+refs/tags/" $2 ":refs/tags/" $2 }' |
       git -C "$tmp" -c gc.auto=0 -c maintenance.auto=false fetch -q --depth=1 --filter=tree:0 \
-        --no-tags --no-recurse-submodules --stdin -- "$url" 2>&1) ||
+        --no-tags --no-recurse-submodules --stdin -- "$GIT_URL" 2>&1) ||
       { printf '%s\n' "$log" | tr -d '\000-\010\013-\037\177' >&2; die "Couldn't fetch the tags of $REPO"; }
     list=$(dated_tags "$tmp")
     rm -rf "$tmp"
@@ -331,7 +317,7 @@ rows=$(printf '%s\n' "$rows" | awk -F'\t' -v OFS='\t' -v now="$now" '
   NR > 1 { row($1, 0) }
   { prev = $0; ts = $1 }
   END { row(now, 1) }')
-n=$(printf '%s\n' "$rows" | awk 'END { print NR }')
+n=$(count_lines "$rows")
 
 if [ "$CSV" -eq 1 ]; then
   echo "version,released_utc,lifespan_hours,is_latest"
