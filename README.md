@@ -25,6 +25,13 @@ in. Otherwise it uses `curl` without logging in, which GitHub limits to 60
 requests an hour. That's enough for occasional use: each run needs one request
 per 100 releases, plus one.
 
+GitHub only lists a repository's newest 1,000 releases without a login, or 10,000
+with one. If there are more, the script says that the older ones are left out;
+`--tags` can read them all.
+
+A self-hosted server can be at the root of its host, or one level down, as in
+`https://example.com/gitlab/group/project`.
+
 ## Usage
 
 ```

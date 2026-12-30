@@ -29,7 +29,13 @@ tab=$(printf '\t')
 
 # Messages can include text from the user or a server, so they're printed with
 # printf (some echos expand backslashes) and without control characters.
-clean() { printf '%s' "$1" | tr -d '\000-\037\177'; }
+clean() { printf '%s' "$1" | tr -d '\011\012' | no_controls; }
+# Drop control characters from stdin, except tabs and newlines. In UTF-8, some are 2
+# bytes long, and dropping one can leave another behind.
+no_controls() {
+  LC_ALL=C tr -d '\000-\010\013-\037\177' |
+    LC_ALL=C awk '{ while (gsub(/\302[\200-\237]/, "")) { } print }'
+}
 say() { printf '%s\n' "$(clean "$1")" >&2; }
 die() { say "$1"; exit 1; }
 bad_usage() { say "$1"; exit 2; }
@@ -108,9 +114,9 @@ else
   esac
   valid_remote "$REPO" "$host" "$RPATH" ||
     bad_usage "Invalid repo: expected owner/repo, a git URL, or (with --tags) a local path"
-  case $scheme://$host in
-    http*://*@*)
-      SECRET=${host%%@*}@
+  case $REPO in
+    http://*|https://*)
+      SECRET=${host%"${host#*@}"}   # "user@", or nothing
       REPO=$scheme://${host#*@}/$RPATH ;;
   esac
   host=${host#*@} RPATH=${RPATH%.git}
@@ -202,7 +208,8 @@ http_get() {
 
 # Read every page of a releases API into $list. $1 is the URL, up to the page
 # number. Returns 1 if there's no such API or repo there. Any other failure is
-# fatal, so that a passing error can't change which source gets used.
+# fatal, so that a passing error can't change which source gets used. Sets LIMITED
+# to 1 if GitHub refuses to list any more.
 api_releases() {
   list="" page=1
   while :; do
@@ -216,6 +223,7 @@ api_releases() {
     esac
     if [ "$count" -lt 0 ]; then
       [ "$page" -gt 1 ] || return 1
+      if [ -n "$GITHUB" ] && [ "$CODE" = 422 ]; then LIMITED=1; return 0; fi
       die "Unexpected reply (HTTP $CODE) for $1$page"
     fi
     [ "$count" -gt 0 ] || return 0
@@ -225,30 +233,59 @@ api_releases() {
   done
 }
 
+# Read the releases of project $2 from the GitLab, Gitea or Forgejo server at URL $1.
+# Returns 1 if there's no such server or project.
+forge_releases() {
+  SOURCE="GitLab releases"
+  id=$(printf '%s\n' "$2" | sed 's,/,%2F,g')
+  api_releases "$1/api/v4/projects/$id/releases?per_page=100&page=" && return
+  case $2 in
+    */*/*) return 1 ;;   # Gitea has no nested groups
+    */*) ;;
+    *) return 1 ;;
+  esac
+  SOURCE="Gitea/Forgejo releases"
+  api_releases "$1/api/v1/repos/$2/releases?limit=50&page="
+}
+
+# Read the releases of $GITHUB. gh is asked for github.com in particular, as it could
+# be set up for a GitHub Enterprise server.
+github_releases() {
+  SOURCE="GitHub releases"
+  LIMITED=0
+  if command -v gh >/dev/null 2>&1 && gh auth status --hostname github.com >/dev/null 2>&1; then
+    if ! list=$(gh api --hostname github.com --paginate --jq '.[] | {tag_name, draft, published_at}' \
+      "repos/$GITHUB/releases?per_page=100"); then
+      # gh prints the error after any releases. Keep them if it was only the limit.
+      list=$(printf '%s\n' "$list" | jq -ces '
+        select(length > 1 and (.[-1].status | tostring) == "422") | .[:-1][]' 2>/dev/null) ||
+        die "Couldn't get the releases of $GITHUB from GitHub"
+      LIMITED=1
+    fi
+    list=$(printf '%s\n' "$list" | jq -rs "$JQ_RELEASES releases")
+  else
+    need curl "Reading GitHub releases without a logged-in gh"
+    api_releases "https://api.github.com/repos/$GITHUB/releases?per_page=100&page=" ||
+      die "Couldn't get the releases of $GITHUB from GitHub (HTTP $CODE): no such public repo, or over the hourly limit"
+  fi
+  if [ "$LIMITED" -eq 1 ]; then
+    newest=$(count_lines "$list")
+    SOURCE="GitHub releases (newest $newest only)"
+    say "GitHub only listed the newest $newest releases, so any older ones are left out; --tags can read them all"
+  fi
+}
+
 # Set $list to lines of "epoch<TAB>tag", and SOURCE to where they came from.
 fetch_releases() {
   if [ -n "$GITHUB" ]; then
-    SOURCE="GitHub releases"
-    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-      list=$(gh api --paginate "repos/$GITHUB/releases?per_page=100") ||
-        die "Couldn't get the releases of $GITHUB from GitHub"
-      list=$(printf '%s\n' "$list" | jq -r "$JQ_RELEASES releases")
-    else
-      need curl "Reading GitHub releases without a logged-in gh"
-      api_releases "https://api.github.com/repos/$GITHUB/releases?per_page=100&page=" ||
-        die "Couldn't get the releases of $GITHUB from GitHub (HTTP $CODE): no such public repo, or over the hourly limit"
-    fi
+    github_releases
     return
   fi
   need curl "Reading releases from $API"
-  SOURCE="GitLab releases"
-  id=$(printf '%s\n' "$RPATH" | sed 's,/,%2F,g')
-  api_releases "$API/api/v4/projects/$id/releases?per_page=100&page=" && return
+  forge_releases "$API" "$RPATH" && return
+  # A self-hosted server can be under a sub-path, such as https://host/gitlab.
   case $RPATH in
-    */*/*) ;;   # Gitea has no nested groups
-    */*)
-      SOURCE="Gitea/Forgejo releases"
-      api_releases "$API/api/v1/repos/$RPATH/releases?limit=50&page=" && return ;;
+    */*/*) forge_releases "$API/${RPATH%%/*}" "${RPATH#*/}" && return ;;
   esac
   die "No releases API found for $REPO: there's no such public repo, or its host isn't GitLab, Gitea or Forgejo. --tags works with any git host."
 }
@@ -288,15 +325,24 @@ choose_tags() {
 # List a repo's tags as "epoch<TAB>tag". The arguments are git options that say
 # where the repo is. The date is when an annotated tag was made, or else its
 # commit's. Very old annotated tags have no date of their own, so they use their
-# commit's. Tags on other objects have none.
+# commit's, which is looked up separately because git gives up on the whole list if a
+# tag's target is missing. Tags on other objects have none. Fails if git does.
 dated_tags() {
-  git "$@" for-each-ref refs/tags \
-    --format='%(creatordate:unix)%09%(*committerdate:unix)%09%(refname:strip=2)' |
-    awk -F'\t' -v OFS='\t' '{ print ($1 != "" ? $1 : $2), $3 }'
+  dates=$(git "$@" for-each-ref --format='%(creatordate:unix)%09%(refname:strip=2)' refs/tags) || return 1
+  printf '%s\n' "$dates" | while IFS= read -r line; do
+    case $line in
+      "$tab"*)
+        date=$(git "$@" for-each-ref --format='%(*committerdate:unix)' "refs/tags/${line#"$tab"}" 2>/dev/null) || date=""
+        line=$date$line ;;
+    esac
+    printf '%s\n' "$line"
+  done
 }
 
-# Fetch the tags in $list, by object ID, into a new repo in $tmp/repo. Any arguments
-# are passed to git fetch.
+# Fetch the tags in $tmp/list, by object ID, into a new repo in $tmp/repo. Any
+# arguments are passed to git fetch.
+# - The tags are named by their line number, as real names could differ only in case,
+#   which some disks can't store.
 # - It must be a new repo each time. After a try with --filter, even a failed one,
 #   git treats the host as somewhere to get missing objects from one by one, and a
 #   full fetch from a plain HTTP file server would then never end.
@@ -307,7 +353,7 @@ dated_tags() {
 fetch_listed() {
   rm -rf "$tmp/repo"
   git init -q --bare --template= --object-format="$format" "$tmp/repo"
-  printf '%s\n' "$list" | awk -F'\t' '{ print "+" $1 ":refs/tags/" $2 }' |
+  awk -F'\t' '{ print "+" $1 ":refs/tags/" NR }' "$tmp/list" |
     LC_ALL=C git --git-dir="$tmp/repo" -c gc.auto=0 -c maintenance.auto=false \
       -c fetch.prune=false -c fetch.pruneTags=false \
       fetch -q "$@" --no-tags --no-recurse-submodules --stdin -- "$GIT_URL" 2>"$tmp/errors"
@@ -315,7 +361,7 @@ fetch_listed() {
 
 # Print git's errors, without control characters or any access token, and exit.
 git_failed() {
-  tr -d '\000-\010\013-\037\177' <"$tmp/errors" | SECRET=$SECRET awk '
+  no_controls <"$tmp/errors" | SECRET=$SECRET awk '
     BEGIN { secret = ENVIRON["SECRET"] }
     {
       while (secret != "" && (i = index($0, secret)))
@@ -329,14 +375,14 @@ git_failed() {
 fetch_tags() {
   need git "--tags"
   SOURCE="git tags"
-  # Never prompt, never fetch missing objects one by one, never use transports that
-  # run commands, and ignore any repo that the environment points to.
-  export GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=https:http:ssh:git:file
+  # Never prompt, never use transports that run commands, and ignore any repo that the
+  # environment points to.
+  export GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https:http:ssh:git:file
   unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_NAMESPACE GIT_OBJECT_DIRECTORY GIT_INDEX_FILE
 
   if [ -n "$LOCAL" ]; then
     git -C "$LOCAL" rev-parse --git-dir >/dev/null || die "Couldn't read a git repo in $LOCAL"
-    list=$(dated_tags -C "$LOCAL")
+    list=$(dated_tags -C "$LOCAL") || die "Couldn't read the tags in $LOCAL"
     choose_tags
   else
     need mktemp "--tags with a remote repo"
@@ -354,23 +400,34 @@ fetch_tags() {
     # the settings of any repo that this was run from.
     list=$(GIT_CEILING_DIRECTORIES=${TMPDIR:-/tmp} git -C "$tmp" ls-remote --tags --refs -- "$GIT_URL" 2>"$tmp/errors") ||
       git_failed "Couldn't list the tags of $REPO"
-    # Keep only names that git allows, as they're about to be used in refspecs.
+    # The IDs are about to be used in refspecs, so check that that's what they are.
     list=$(printf '%s\n' "$list" | awk -F'\t' -v OFS='\t' '
-      sub(/^refs\/tags\//, "", $2) && $2 !~ /[[:cntrl:] ~^:?*\\[]/ { print $1, $2 }')
+      $1 ~ /^[0-9a-f]+$/ && sub(/^refs\/tags\//, "", $2) { print $1, $2 }')
     choose_tags
 
     format=sha1
     oid=${list%%"$tab"*}
     [ "${#oid}" -ne 64 ] || format=sha256
     say "Fetching $(number_of "$(count_lines "$list")" tag) from $REPO..."
-    # Only the tagged commits, and not their files if the host can leave them out.
-    # Plain HTTP file servers can only send everything.
+    printf '%s\n' "$list" >"$tmp/list"
+    export GIT_NO_LAZY_FETCH=1   # never fetch missing objects one by one
+    # Try for only the tagged commits, and not their files.
     if ! fetch_listed --depth=1 --filter=tree:0; then
-      grep -q shallow "$tmp/errors" || git_failed "Couldn't fetch the tags of $REPO"
-      say "This host can't send only the tagged commits, so fetching their full history..."
-      fetch_listed || git_failed "Couldn't fetch the tags of $REPO"
+      case $(cat "$tmp/errors") in
+        *shallow*)   # plain HTTP file servers can only send everything
+          say "This host can't send only the tagged commits, so fetching their full history..."
+          fetch_listed || git_failed "Couldn't fetch the tags of $REPO" ;;
+        *"necessary objects"*)   # the filter leaves out a tree that's tagged directly
+          say "Some tags aren't on commits, so fetching lists of files too..."
+          fetch_listed --depth=1 --filter=blob:none || git_failed "Couldn't fetch the tags of $REPO" ;;
+        *) git_failed "Couldn't fetch the tags of $REPO" ;;
+      esac
     fi
-    list=$(dated_tags --git-dir="$tmp/repo")
+    list=$(dated_tags --git-dir="$tmp/repo" 2>"$tmp/errors") || git_failed "Couldn't read the tags of $REPO"
+    # Put the real names back.
+    list=$(printf '%s\n' "$list" | awk -F'\t' -v OFS='\t' '
+      NR == FNR { name[FNR] = $2; next }
+      { print $1, name[$2] }' "$tmp/list" -)
     rm -rf "$tmp"
     tmp=""
   fi
