@@ -84,16 +84,46 @@ switches to tags by itself.
   lifespan of 0 hours. They're put in version order, with pre-releases (such as
   `-rc1` or `-beta`) before their final version.
 - Remote tags are fetched to a temporary directory (in `TMPDIR`, or else `/tmp`),
-  which is deleted on exit. It's usually under 2 MB. Hosts that don't support
-  partial clone, such as kernel.org, send the tagged files too: all of git's own
-  tags there take about 56 MB and 2 minutes. A narrower `--match` fetches less.
-  Plain HTTP file servers can only send the full history, which can be much bigger.
+  which is deleted on exit. That's usually a few MB, but it can be far more. See
+  [Large downloads](#large-downloads).
 - For a remote repository, only your global git settings apply, not those of a
   repository that you run the script from.
 - An access token given in a web URL (`https://TOKEN@host/path`) is passed to git,
   but not printed.
 
 Without `--tags`, the script writes nothing to disk.
+
+### Large downloads
+
+> **Note:** Some repositories make the script download a lot of data and take
+> minutes or longer, mostly with `--tags`.
+
+Likely cases, with rough figures measured in December 2026:
+
+| Example                                                         | Time  | Data  | Why                                    |
+|-----------------------------------------------------------------|-------|-------|----------------------------------------|
+| `--tags https://git.kernel.org/pub/scm/git/git.git`             | 2 min | 57 MB | The host sends the files of all 1,022 tagged versions |
+| The same, with `--match v2.56.0`                                | 30 s  | 14 MB | It sends the files of one version      |
+| `renovatebot/renovate`, with `gh` logged in                     | 1 min | 50 MB (estimated) | 10,000 releases, with their notes, in 100 requests |
+| For comparison: `--tags https://github.com/git/git`             | 5 s   | 4 MB  | GitHub can leave the files out         |
+
+- **`--tags` on hosts without partial clone**, such as kernel.org and SourceHut, is
+  the most likely to be slow, as they send the files of every tagged version. It
+  depends on the size of the project: the Linux kernel is far bigger than git, so
+  expect all of its tags on kernel.org to take far longer than the example above.
+- **`--tags` on a plain HTTP file server** downloads the project's full history. The
+  script says so when this happens.
+- **Projects with thousands of releases**, such as those with automatic or nightly
+  releases, need one request for every 50 or 100 releases.
+
+To download less:
+
+- Use a mirror on GitHub, GitLab or Codeberg if there is one. All of the Linux
+  kernel's tags take 2 seconds and 5 MB from `https://github.com/torvalds/linux`.
+- Use a narrower `--match`, such as `--match 'v2.5?.0'`.
+- If you already have a clone, run `--tags` on its path, which downloads nothing. Run
+  `git fetch --tags` in it first if it might be out of date.
+- If `/tmp` is small or held in memory, set `TMPDIR` to a directory with more room.
 
 ## Output
 
