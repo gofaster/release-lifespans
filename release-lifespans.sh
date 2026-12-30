@@ -3,7 +3,7 @@
 # live (its lifespan) before the next release, then summarise.
 #
 # Usage: ./release-lifespans.sh [--csv | --chart [--log | --linear]]
-#                               [--tags [--match GLOB]] [owner/repo | URL | path]
+#                               [--tags [--match GLOB]] <owner/repo | URL | path>
 #   --csv   Print the per-release rows as CSV (no summary), for spreadsheets etc.
 #           Columns: version,released_utc,lifespan_hours,is_latest
 #   --chart Show a bar chart of lifespans instead of the table, then the summary.
@@ -40,7 +40,7 @@ CHART=0
 SCALE=""   # empty: chosen from the data
 TAGS=0
 MATCH=""   # empty: tags that look like versions
-REPO=TrunkRecorder/trunk-recorder-pro
+REPO=""
 have_repo=0
 while [ $# -gt 0 ]; do
   case $1 in
@@ -65,6 +65,7 @@ done
 [ "$CSV" -eq 1 ] && [ "$CHART" -eq 1 ] && bad_usage "--csv and --chart can't be used together"
 [ "$CHART" -eq 0 ] && [ -n "$SCALE" ] && bad_usage "--log and --linear need --chart"
 [ "$TAGS" -eq 0 ] && [ -n "$MATCH" ] && bad_usage "--match needs --tags"
+[ "$have_repo" -eq 1 ] || { say "No repo given"; usage >&2; exit 2; }
 
 # Whether $1 is safe to use as a remote repo, given the host (with any user and
 # port) and path it was split into: a strict allowlist, so that nothing in it can

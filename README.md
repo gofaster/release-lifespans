@@ -8,8 +8,7 @@ lifespans.
 It works with any public repository that publishes releases on GitHub, GitLab,
 Gitea or Forgejo (such as Codeberg), including self-hosted GitLab, Gitea and
 Forgejo. With `--tags`, it works with any git repository, using tags in place of
-releases. It defaults to
-[TrunkRecorder/trunk-recorder-pro](https://github.com/TrunkRecorder/trunk-recorder-pro).
+releases.
 
 ## Requirements
 
@@ -30,7 +29,7 @@ per 100 releases, plus one.
 
 ```
 ./release-lifespans.sh [--csv | --chart [--log | --linear]]
-                       [--tags [--match GLOB]] [owner/repo | URL | path]
+                       [--tags [--match GLOB]] <owner/repo | URL | path>
 ```
 
 | Option         | What it does                                                         |
@@ -43,7 +42,7 @@ per 100 releases, plus one.
 | `--tags`       | Uses git tags in place of published releases. See [Git tags](#git-tags). |
 | `--match GLOB` | With `--tags`, counts only the tags that match the pattern.          |
 | `-h`, `--help` | Shows usage.                                                         |
-| `owner/repo`   | A GitHub repository. Defaults to `TrunkRecorder/trunk-recorder-pro`. |
+| `owner/repo`   | A GitHub repository.                                                 |
 | `URL`          | A repository on any host: `https://host/path`, `ssh://git@host/path` or `git@host:path`. |
 | `path`         | With `--tags`, a local repository: `.`, or a path starting with `/`, `./` or `../`. |
 
@@ -57,7 +56,7 @@ per 100 releases, plus one.
 
 `--csv` and `--chart` can't be used together, nor can `--log` and `--linear`,
 which both need `--chart`. `--match` needs `--tags`. An unknown option, a bad
-combination or an invalid repository name exits with code 2. A repository that
+combination, or a missing or invalid repository exits with code 2. A repository that
 can't be read, or that has no releases, exits with code 1.
 
 ### Git tags
@@ -122,7 +121,7 @@ version,released_utc,lifespan_hours,is_latest
 
 Dates are full ISO 8601 timestamps in UTC. CSV output has no "report
 produced" line, so the file stays plain CSV. Save it with
-`./release-lifespans.sh --csv > lifespans.csv`.
+`./release-lifespans.sh --csv owner/repo > lifespans.csv`.
 
 ### Chart (`--chart`)
 
@@ -140,7 +139,7 @@ produced" line, so the file stays plain CSV. Save it with
 - Only the shortest, longest and latest bars are labelled with their value; use
   the table for the rest.
 - The chart fits the terminal width. Set `COLUMNS` to change it, e.g.
-  `COLUMNS=120 ./release-lifespans.sh --chart`.
+  `COLUMNS=120 ./release-lifespans.sh --chart owner/repo`.
 - On a linear scale, the axis is ticked in whole days (24 h, 48 h, ...), spaced
   further apart on narrow terminals.
 - It needs a terminal and font that show Unicode block characters.
