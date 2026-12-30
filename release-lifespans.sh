@@ -134,10 +134,14 @@ JQ_RELEASES=$JQ_ROWS'
     capture("^(?<t>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8})([.][0-9]+)?(Z|(?<s>[+-])(?<h>[0-9]{2}):?(?<m>[0-9]{2}))$")
     | (.t + "Z" | fromdateiso8601)
       - (if .s then (if .s == "-" then -1 else 1 end) * ((.h | tonumber) * 3600 + (.m | tonumber) * 60) else 0 end);
-  .[] | objects | select((.draft or .upcoming_release) | not)
-  | (.tag_name | strings) as $tag
-  | (.released_at // .published_at | epoch?) as $epoch
-  | row($epoch; $tag)'
+  def releases:
+    .[] | objects | select((.draft or .upcoming_release) | not)
+    | (.tag_name | strings) as $tag
+    | (.released_at // .published_at | epoch?) as $epoch
+    | row($epoch; $tag);'
+# For a slurped page: how many releases it has, or -1 if it isn't a list, then rows.
+JQ_PAGE=$JQ_RELEASES'
+  if length == 1 and (.[0] | type) == "array" then .[0] | length, releases else -1 end'
 JQ_TAGS=$JQ_ROWS'
   split("\t") | (.[0] | tonumber?) as $epoch | row($epoch; .[1])'
 
@@ -162,8 +166,8 @@ api_releases() {
     count=-1
     case $CODE in
       200)
-        count=$(printf '%s\n' "$BODY" | jq -s '
-          if length == 1 and (.[0] | type) == "array" then .[0] | length else -1 end' 2>/dev/null) || count=-1 ;;
+        page_rows=$(printf '%s\n' "$BODY" | jq -rs "$JQ_PAGE" 2>/dev/null) || page_rows=-1
+        count=${page_rows%%"$nl"*} ;;
       429|5*) die "The server returned HTTP $CODE for $1$page; try again later" ;;
     esac
     if [ "$count" -lt 0 ]; then
@@ -171,8 +175,7 @@ api_releases() {
       die "Unexpected reply (HTTP $CODE) for $1$page"
     fi
     [ "$count" -gt 0 ] || return 0
-    rows=$rows$(printf '%s\n' "$BODY" | jq -r "$JQ_RELEASES") || die "Couldn't read the releases from $1$page"
-    rows=$rows$nl
+    rows=$rows${page_rows#"$count"}$nl
     page=$((page + 1))
     [ "$page" -le 100 ] || die "Gave up after 100 pages of releases from $1"
   done
@@ -184,7 +187,7 @@ fetch_releases() {
     if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
       rows=$(gh api --paginate "repos/$GITHUB/releases?per_page=100") ||
         die "Couldn't get the releases of $GITHUB from GitHub"
-      rows=$(printf '%s\n' "$rows" | jq -r "$JQ_RELEASES")
+      rows=$(printf '%s\n' "$rows" | jq -r "$JQ_RELEASES releases")
     else
       need curl "Reading GitHub releases without a logged-in gh"
       api_releases "https://api.github.com/repos/$GITHUB/releases?per_page=100&page=" ||
@@ -282,7 +285,9 @@ fetch_tags() {
     git init -q --bare --template= --object-format="$format" "$tmp"
     # Only the tagged commits, and not their files if the host can leave them out.
     # git's messages are only shown if it fails, as it warns if the host can't.
-    log=$(printf '%s\n' "$list" | awk -F'\t' '{ print "+refs/tags/" $2 ":refs/tags/" $2 }' |
+    # Asking by object ID avoids git searching every ref for each name, which takes
+    # several seconds for 5000 tags.
+    log=$(printf '%s\n' "$list" | awk -F'\t' '{ print "+" $1 ":refs/tags/" $2 }' |
       git -C "$tmp" -c gc.auto=0 -c maintenance.auto=false fetch -q --depth=1 --filter=tree:0 \
         --no-tags --no-recurse-submodules --stdin -- "$GIT_URL" 2>&1) ||
       { printf '%s\n' "$log" | tr -d '\000-\010\013-\037\177' >&2; die "Couldn't fetch the tags of $REPO"; }
