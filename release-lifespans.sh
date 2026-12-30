@@ -218,9 +218,9 @@ api_releases() {
       die "Unexpected reply (HTTP $CODE) for $1$page"
     fi
     [ "$count" -gt 0 ] || return 0
+    [ "$page" -le 200 ] || die "Gave up after 200 pages of releases from $1"
     list=$list${lines#"$count"}$nl
     page=$((page + 1))
-    [ "$page" -le 100 ] || die "Gave up after 100 pages of releases from $1"
   done
 }
 
@@ -294,13 +294,20 @@ dated_tags() {
     awk -F'\t' -v OFS='\t' '{ print ($1 != "" ? $1 : $2), $3 }'
 }
 
-# Fetch the tags in $list, by object ID, into the repo in $tmp. Any arguments are
-# passed to git fetch. The user's own prune settings would add refspecs that clash
-# with these. Asking by ID avoids git searching every ref for each name, which takes
-# several seconds for 5000 tags. The C locale is so that errors can be recognised.
+# Fetch the tags in $list, by object ID, into a new repo in $tmp/repo. Any arguments
+# are passed to git fetch.
+# - It must be a new repo each time. After a try with --filter, even a failed one,
+#   git treats the host as somewhere to get missing objects from one by one, and a
+#   full fetch from a plain HTTP file server would then never end.
+# - The user's own prune settings would add refspecs that clash with these.
+# - Asking by ID avoids git searching every ref for each name, which takes several
+#   seconds for 5000 tags.
+# - The C locale is so that errors can be recognised.
 fetch_listed() {
+  rm -rf "$tmp/repo"
+  git init -q --bare --template= --object-format="$format" "$tmp/repo"
   printf '%s\n' "$list" | awk -F'\t' '{ print "+" $1 ":refs/tags/" $2 }' |
-    LC_ALL=C git --git-dir="$tmp" -c gc.auto=0 -c maintenance.auto=false \
+    LC_ALL=C git --git-dir="$tmp/repo" -c gc.auto=0 -c maintenance.auto=false \
       -c fetch.prune=false -c fetch.pruneTags=false \
       fetch -q "$@" --no-tags --no-recurse-submodules --stdin -- "$GIT_URL" 2>"$tmp/errors"
 }
@@ -321,9 +328,9 @@ git_failed() {
 fetch_tags() {
   need git "--tags"
   SOURCE="git tags"
-  # Never prompt, never use transports that run commands, and ignore any repo
-  # that the environment points to.
-  export GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https:http:ssh:git:file
+  # Never prompt, never fetch missing objects one by one, never use transports that
+  # run commands, and ignore any repo that the environment points to.
+  export GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=https:http:ssh:git:file
   unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_NAMESPACE GIT_OBJECT_DIRECTORY GIT_INDEX_FILE
 
   if [ -n "$LOCAL" ]; then
@@ -355,7 +362,6 @@ fetch_tags() {
     oid=${list%%"$tab"*}
     [ "${#oid}" -ne 64 ] || format=sha256
     say "Fetching $(number_of "$(count_lines "$list")" tag) from $REPO..."
-    git init -q --bare --template= --object-format="$format" "$tmp"
     # Only the tagged commits, and not their files if the host can leave them out.
     # Plain HTTP file servers can only send everything.
     if ! fetch_listed --depth=1 --filter=tree:0; then
@@ -363,7 +369,7 @@ fetch_tags() {
       say "This host can't send only the tagged commits, so fetching their full history..."
       fetch_listed || git_failed "Couldn't fetch the tags of $REPO"
     fi
-    list=$(dated_tags --git-dir="$tmp")
+    list=$(dated_tags --git-dir="$tmp/repo")
     rm -rf "$tmp"
     tmp=""
   fi
