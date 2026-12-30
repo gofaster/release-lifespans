@@ -37,8 +37,11 @@ no_controls() {
     LC_ALL=C awk '{ while (gsub(/\302[\200-\237]/, "")) { } print }'
 }
 say() { printf '%s\n' "$(clean "$1")" >&2; }
-die() { say "$1"; exit 1; }
-bad_usage() { say "$1"; exit 2; }
+die() { say "Error: $1"; exit 1; }
+# For arguments that can't be used. The second also prints the usage, set apart by a
+# blank line so that the message stands out.
+bad_usage() { say "Error: $1"; exit 2; }
+bad_usage_help() { say "Error: $1"; echo >&2; usage >&2; exit 2; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$2 needs $1, which isn't installed"; }
 
 CSV=0
@@ -61,7 +64,7 @@ while [ $# -gt 0 ]; do
       MATCH=$2
       shift ;;
     -h|--help) usage; exit 0 ;;
-    -*) say "Unknown option: $1"; usage >&2; exit 2 ;;
+    -*) bad_usage_help "Unknown option: $1" ;;
     *)
       [ "$have_repo" -eq 0 ] || bad_usage "Only one repo may be given"
       REPO=$1 have_repo=1 ;;
@@ -71,7 +74,7 @@ done
 [ "$CSV" -eq 1 ] && [ "$CHART" -eq 1 ] && bad_usage "--csv and --chart can't be used together"
 [ "$CHART" -eq 0 ] && [ -n "$SCALE" ] && bad_usage "--log and --linear need --chart"
 [ "$TAGS" -eq 0 ] && [ -n "$MATCH" ] && bad_usage "--match needs --tags"
-[ "$have_repo" -eq 1 ] || { say "No repo given"; usage >&2; exit 2; }
+[ "$have_repo" -eq 1 ] || bad_usage_help "No repo given"
 
 # Whether $1 is safe to use as a remote repo, given the host (with any user and
 # port) and path it was split into: a strict allowlist, so that nothing in it can
