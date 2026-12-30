@@ -82,8 +82,9 @@ valid_remote() (
 
 # Work out where the repo is. Sets LOCAL to its directory, or GITHUB to its
 # owner/repo, or API to its host's base URL and RPATH to its path there. For any
-# remote repo, sets GIT_URL to what git should fetch from.
-LOCAL="" GITHUB="" API="" RPATH="" GIT_URL=""
+# remote repo, sets GIT_URL to what git should fetch from. A user in a web URL may
+# be an access token, so it's kept out of REPO, which gets printed, and in SECRET.
+LOCAL="" GITHUB="" API="" RPATH="" GIT_URL="" SECRET=""
 case $REPO in
   .|..|./*|../*|/*) LOCAL=$REPO ;;
   file:///*) LOCAL=${REPO#file://} ;;
@@ -93,6 +94,7 @@ if [ -n "$LOCAL" ]; then
   [ -d "$LOCAL" ] || die "No such directory: $LOCAL"
 else
   REPO=${REPO%/}
+  GIT_URL=$REPO
   scheme=https host=""   # an unknown form leaves host empty, which is invalid
   case $REPO in
     https://*/*|http://*/*|ssh://*/*|git://*/*)
@@ -101,11 +103,15 @@ else
     *://*) ;;
     *@*:*) host=${REPO%%:*} RPATH=${REPO#*:}; RPATH=${RPATH#/} ;;
     */*/*|*[:@~+]*) ;;
-    */*) host=github.com RPATH=$REPO ;;
+    */*) host=github.com RPATH=$REPO GIT_URL=https://github.com/$REPO ;;
   esac
   valid_remote "$REPO" "$host" "$RPATH" ||
     bad_usage "Invalid repo: expected owner/repo, a git URL, or (with --tags) a local path"
-  GIT_URL=$REPO
+  case $scheme://$host in
+    http*://*@*)
+      SECRET=${host%%@*}@
+      REPO=$scheme://${host#*@}/$RPATH ;;
+  esac
   host=${host#*@} RPATH=${RPATH%.git}
   case $scheme in ssh|git) scheme=https host=${host%%:*} ;; esac   # the port isn't the web server's
   host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
@@ -113,37 +119,74 @@ else
     github.com|www.github.com)
       case $RPATH in
         */*/*|/*|*/) ;;
-        */*) GITHUB=$RPATH REPO=$RPATH GIT_URL=https://github.com/$RPATH ;;
+        */*) GITHUB=$RPATH REPO=$RPATH ;;
       esac
       [ -n "$GITHUB" ] || bad_usage "Invalid repo: a GitHub URL should end in owner/repo" ;;
     *) API=$scheme://$host ;;
   esac
 fi
 
-# Turn releases into rows of "epoch<TAB>tag<TAB>iso-date". The first filter reads
-# any forge's releases: GitLab calls the date released_at, and the others
-# published_at. Drafts and GitLab's upcoming releases are left out. Dates may have
-# fractions of a second and a UTC offset. Control characters in tags are dropped.
-JQ_ROWS='
-  def row($epoch; $tag):
-    ($tag | explode | map(select(. >= 32 and (. < 127 or . > 159))) | implode) as $t
-    | select($t != "")
-    | "\($epoch)\t\($t)\t\($epoch | todateiso8601)";'
-JQ_RELEASES=$JQ_ROWS'
+# jq filters. They don't use regular expressions, which jq can be built without.
+JQ_CLEAN='
+  # Drop control characters.
+  def clean: explode | map(select(. >= 32 and (. < 127 or . > 159))) | implode;'
+
+# Turn any forge's releases into lines of "epoch<TAB>tag". GitLab calls the date
+# released_at, and the others published_at. Drafts and GitLab's upcoming releases
+# are left out. The epoch or tag is empty if it can't be read.
+JQ_RELEASES=$JQ_CLEAN'
+  # Dates may have fractions of a second, and end in Z, +hh:mm or +hhmm.
+  def digits: explode | all(.[]; . >= 48 and . <= 57);
   def epoch:
-    capture("^(?<t>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8})([.][0-9]+)?(Z|(?<s>[+-])(?<h>[0-9]{2}):?(?<m>[0-9]{2}))$")
-    | (.t + "Z" | fromdateiso8601)
-      - (if .s then (if .s == "-" then -1 else 1 end) * ((.h | tonumber) * 3600 + (.m | tonumber) * 60) else 0 end);
+    (if endswith("Z") then 1 elif .[-3:-2] == ":" then 6 else 5 end) as $n
+    | .[19:length - $n] as $fraction
+    | .[length - $n:] as $zone
+    | ($zone[1:] | split(":") | join("")) as $hhmm
+    | if ($fraction == "" or ($fraction[:1] == "." and ($fraction[1:] | digits))) and ($hhmm | digits)
+        then . else error("bad date") end
+    | (.[:19] + "Z" | fromdateiso8601)
+      - (if $n == 1 then 0
+         else ({"+": 1, "-": -1}[$zone[:1]]) * (($hhmm[:2] | tonumber) * 3600 + ($hhmm[2:] | tonumber) * 60) end);
   def releases:
-    .[] | objects | select((.draft or .upcoming_release) | not)
-    | (.tag_name | strings) as $tag
-    | (.released_at // .published_at | epoch?) as $epoch
-    | row($epoch; $tag);'
-# For a slurped page: how many releases it has, or -1 if it isn't a list, then rows.
+    .[] | if type == "object" then . else {} end
+    | select((.draft or .upcoming_release) | not)
+    | (.released_at // .published_at | epoch? // "") as $epoch
+    | (.tag_name | if type == "string" then clean else "" end) as $tag
+    | "\($epoch)\t\($tag)";'
+# For a slurped page: how many releases it has, or -1 if it isn't a list, then lines.
 JQ_PAGE=$JQ_RELEASES'
   if length == 1 and (.[0] | type) == "array" then .[0] | length, releases else -1 end'
-JQ_TAGS=$JQ_ROWS'
-  split("\t") | (.[0] | tonumber?) as $epoch | row($epoch; .[1])'
+
+# Turn those lines, slurped, into rows of "epoch<TAB>tag<TAB>iso-date", oldest
+# first, after a line with the number left out for having no readable date or tag,
+# and the number left out for being in the future. Allows for clocks that are up to
+# 5 minutes out, so that a brand new release isn't left out.
+JQ_ROWS=$JQ_CLEAN'
+  # A key to sort tags by version. Numbers compare by value, and separators are
+  # ignored. From lowest to highest, what can follow a common start is: a
+  # pre-release word, nothing, a number, any other word.
+  def version:
+    reduce (.[:200] | ascii_downcase | explode[]) as $c ({kind: 0, parts: []};
+      (if $c >= 48 and $c <= 57 then 2 elif $c >= 97 and $c <= 122 then 3 else 0 end) as $kind
+      | if $kind == 0 then .
+        elif $kind == .kind then .parts[-1].chars += [$c]
+        else .parts += [{kind: $kind, chars: [$c]}] end
+      | .kind = $kind)
+    | .parts
+    | [range(length) as $i
+       | (.[$i].chars | implode) as $text
+       | if .[$i].kind == 2 then [2, ($text | tonumber)]
+         elif ({alpha: 1, beta: 1, dev: 1, milestone: 1, nightly: 1, pre: 1, preview: 1, rc: 1, snapshot: 1}[$text])
+           or ({a: 1, b: 1, m: 1}[$text] and .[$i + 1].kind == 2) then [0, $text]
+         else [3, $text] end] + [[1]];
+  split("\n") | map(select(. != "") | split("\t")
+    | {epoch: (.[0] | tonumber? // null), tag: (.[1] // "" | clean)})
+  | map(select(.epoch != null and .tag != "")) as $read
+  | ($read | map(select(.epoch <= $now + 300))) as $past
+  | "\(length - ($read | length)) \(($read | length) - ($past | length))",
+    ($past | group_by(.epoch)[]
+     | if length > 1 then sort_by([(.tag | version), .tag]) else . end
+     | .[] | "\(.epoch)\t\(.tag)\t\(.epoch | todateiso8601)")'
 
 # Fetch URL $1, setting BODY and CODE (the HTTP status).
 http_get() {
@@ -156,18 +199,18 @@ http_get() {
   BODY=${BODY%"$nl"*}
 }
 
-# Read every page of a releases API into rows. $1 is the URL, up to the page
+# Read every page of a releases API into $list. $1 is the URL, up to the page
 # number. Returns 1 if there's no such API or repo there. Any other failure is
 # fatal, so that a passing error can't change which source gets used.
 api_releases() {
-  rows="" page=1
+  list="" page=1
   while :; do
     http_get "$1$page"
     count=-1
     case $CODE in
       200)
-        page_rows=$(printf '%s\n' "$BODY" | jq -rs "$JQ_PAGE" 2>/dev/null) || page_rows=-1
-        count=${page_rows%%"$nl"*} ;;
+        lines=$(printf '%s\n' "$BODY" | jq -rs "$JQ_PAGE" 2>/dev/null) || lines=-1
+        count=${lines%%"$nl"*} ;;
       429|5*) die "The server returned HTTP $CODE for $1$page; try again later" ;;
     esac
     if [ "$count" -lt 0 ]; then
@@ -175,19 +218,20 @@ api_releases() {
       die "Unexpected reply (HTTP $CODE) for $1$page"
     fi
     [ "$count" -gt 0 ] || return 0
-    rows=$rows${page_rows#"$count"}$nl
+    list=$list${lines#"$count"}$nl
     page=$((page + 1))
     [ "$page" -le 100 ] || die "Gave up after 100 pages of releases from $1"
   done
 }
 
+# Set $list to lines of "epoch<TAB>tag", and SOURCE to where they came from.
 fetch_releases() {
   if [ -n "$GITHUB" ]; then
     SOURCE="GitHub releases"
     if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-      rows=$(gh api --paginate "repos/$GITHUB/releases?per_page=100") ||
+      list=$(gh api --paginate "repos/$GITHUB/releases?per_page=100") ||
         die "Couldn't get the releases of $GITHUB from GitHub"
-      rows=$(printf '%s\n' "$rows" | jq -r "$JQ_RELEASES releases")
+      list=$(printf '%s\n' "$list" | jq -r "$JQ_RELEASES releases")
     else
       need curl "Reading GitHub releases without a logged-in gh"
       api_releases "https://api.github.com/repos/$GITHUB/releases?per_page=100&page=" ||
@@ -221,7 +265,8 @@ pick_tags() {
   done
 }
 
-tags() { if [ "$1" -eq 1 ]; then echo "1 tag"; else echo "$1 tags"; fi; }
+# "1 tag" or "2 tags", given 1 or 2 and "tag".
+number_of() { if [ "$1" -eq 1 ]; then echo "$1 $2"; else echo "$1 ${2}s"; fi; }
 
 count_lines() { printf '%s\n' "$1" | awk 'NF { n++ } END { print n + 0 }'; }
 
@@ -235,19 +280,44 @@ choose_tags() {
     [ "$skipped" -lt "$total" ] || die "No tags match $MATCH (out of $total)"
   else
     [ "$skipped" -lt "$total" ] || die "No tags are named like a version (out of $total); use --match '*' to include all tags"
-    [ "$skipped" -eq 0 ] || say "Skipped $(tags "$skipped") not named like a version; use --match '*' to include all tags"
+    [ "$skipped" -eq 0 ] || say "Skipped $(number_of "$skipped" tag) not named like a version; use --match '*' to include all tags"
   fi
 }
 
-# List the tags of the repo in directory $1 as "epoch<TAB>tag". The date is when
-# an annotated tag was made, or else its commit's. Very old annotated tags have no
-# date of their own, so they use their commit's. Tags on other objects have none.
+# List a repo's tags as "epoch<TAB>tag". The arguments are git options that say
+# where the repo is. The date is when an annotated tag was made, or else its
+# commit's. Very old annotated tags have no date of their own, so they use their
+# commit's. Tags on other objects have none.
 dated_tags() {
-  git -C "$1" for-each-ref refs/tags \
+  git "$@" for-each-ref refs/tags \
     --format='%(creatordate:unix)%09%(*committerdate:unix)%09%(refname:strip=2)' |
     awk -F'\t' -v OFS='\t' '{ print ($1 != "" ? $1 : $2), $3 }'
 }
 
+# Fetch the tags in $list, by object ID, into the repo in $tmp. Any arguments are
+# passed to git fetch. The user's own prune settings would add refspecs that clash
+# with these. Asking by ID avoids git searching every ref for each name, which takes
+# several seconds for 5000 tags. The C locale is so that errors can be recognised.
+fetch_listed() {
+  printf '%s\n' "$list" | awk -F'\t' '{ print "+" $1 ":refs/tags/" $2 }' |
+    LC_ALL=C git --git-dir="$tmp" -c gc.auto=0 -c maintenance.auto=false \
+      -c fetch.prune=false -c fetch.pruneTags=false \
+      fetch -q "$@" --no-tags --no-recurse-submodules --stdin -- "$GIT_URL" 2>"$tmp/errors"
+}
+
+# Print git's errors, without control characters or any access token, and exit.
+git_failed() {
+  tr -d '\000-\010\013-\037\177' <"$tmp/errors" | SECRET=$SECRET awk '
+    BEGIN { secret = ENVIRON["SECRET"] }
+    {
+      while (secret != "" && (i = index($0, secret)))
+        $0 = substr($0, 1, i - 1) substr($0, i + length(secret))
+      print
+    }' >&2
+  die "$1"
+}
+
+# Like fetch_releases, but from git tags.
 fetch_tags() {
   need git "--tags"
   SOURCE="git tags"
@@ -258,7 +328,7 @@ fetch_tags() {
 
   if [ -n "$LOCAL" ]; then
     git -C "$LOCAL" rev-parse --git-dir >/dev/null || die "Couldn't read a git repo in $LOCAL"
-    list=$(dated_tags "$LOCAL")
+    list=$(dated_tags -C "$LOCAL")
     choose_tags
   else
     need mktemp "--tags with a remote repo"
@@ -266,7 +336,16 @@ fetch_tags() {
     version=$(git --version)
     printf '%s\n' "$version" | awk '{ split($3, v, "."); exit (v[1] * 1000 + v[2] < 2029) }' ||
       die "--tags with a remote repo needs git 2.29 or later; this is $version"
-    list=$(git ls-remote --tags --refs -- "$GIT_URL") || die "Couldn't list the tags of $REPO"
+    tmp=""
+    trap '[ -z "$tmp" ] || rm -rf "$tmp"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/release-lifespans.XXXXXX") || die "Couldn't make a temporary directory"
+    # Run in $tmp, and don't look above it, so that listing and fetching both ignore
+    # the settings of any repo that this was run from.
+    list=$(GIT_CEILING_DIRECTORIES=${TMPDIR:-/tmp} git -C "$tmp" ls-remote --tags --refs -- "$GIT_URL" 2>"$tmp/errors") ||
+      git_failed "Couldn't list the tags of $REPO"
     # Keep only names that git allows, as they're about to be used in refspecs.
     list=$(printf '%s\n' "$list" | awk -F'\t' -v OFS='\t' '
       sub(/^refs\/tags\//, "", $2) && $2 !~ /[[:cntrl:] ~^:?*\\[]/ { print $1, $2 }')
@@ -275,44 +354,44 @@ fetch_tags() {
     format=sha1
     oid=${list%%"$tab"*}
     [ "${#oid}" -ne 64 ] || format=sha256
-    tmp=""
-    trap '[ -z "$tmp" ] || rm -rf "$tmp"' EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/release-lifespans.XXXXXX") || die "Couldn't make a temporary directory"
-    say "Fetching $(tags "$(count_lines "$list")") from $REPO..."
+    say "Fetching $(number_of "$(count_lines "$list")" tag) from $REPO..."
     git init -q --bare --template= --object-format="$format" "$tmp"
     # Only the tagged commits, and not their files if the host can leave them out.
-    # git's messages are only shown if it fails, as it warns if the host can't.
-    # Asking by object ID avoids git searching every ref for each name, which takes
-    # several seconds for 5000 tags.
-    log=$(printf '%s\n' "$list" | awk -F'\t' '{ print "+" $1 ":refs/tags/" $2 }' |
-      git -C "$tmp" -c gc.auto=0 -c maintenance.auto=false fetch -q --depth=1 --filter=tree:0 \
-        --no-tags --no-recurse-submodules --stdin -- "$GIT_URL" 2>&1) ||
-      { printf '%s\n' "$log" | tr -d '\000-\010\013-\037\177' >&2; die "Couldn't fetch the tags of $REPO"; }
-    list=$(dated_tags "$tmp")
+    # Plain HTTP file servers can only send everything.
+    if ! fetch_listed --depth=1 --filter=tree:0; then
+      grep -q shallow "$tmp/errors" || git_failed "Couldn't fetch the tags of $REPO"
+      say "This host can't send only the tagged commits, so fetching their full history..."
+      fetch_listed || git_failed "Couldn't fetch the tags of $REPO"
+    fi
+    list=$(dated_tags --git-dir="$tmp")
     rm -rf "$tmp"
     tmp=""
   fi
-
-  rows=$(printf '%s\n' "$list" | jq -rR "$JQ_TAGS")
-  undated=$(($(count_lines "$list") - $(count_lines "$rows")))
-  [ "$undated" -eq 0 ] || say "Skipped $(tags "$undated") with no date"
 }
 
 need jq "This script"
-if [ "$TAGS" -eq 1 ]; then fetch_tags; else fetch_releases; fi
+if [ "$TAGS" -eq 1 ]; then
+  kind=tag
+  fetch_tags
+else
+  kind=release
+  fetch_releases
+fi
+now=$(jq -n 'now | floor')
 
 # Published releases as "epoch<TAB>tag<TAB>iso-date", oldest first.
-rows=$(printf '%s\n' "$rows" | awk 'NF' | sort -n)
+rows=$(printf '%s\n' "$list" | jq -rRs --argjson now "$now" "$JQ_ROWS")
+skipped=${rows%%"$nl"*}
+rows=${rows#"$skipped"}
+rows=${rows#"$nl"}
+unreadable=${skipped% *} future=${skipped#* }
+[ "$unreadable" -eq 0 ] || say "Skipped $(number_of "$unreadable" "$kind") with no readable date or name"
+[ "$future" -eq 0 ] || say "Skipped $(number_of "$future" "$kind") dated in the future"
 
 if [ -z "$rows" ]; then
-  if [ "$TAGS" -eq 1 ]; then die "No dated tags found for $REPO"; fi
+  if [ "$TAGS" -eq 1 ]; then die "No usable tags found for $REPO"; fi
   die "No releases found for $REPO; --tags uses its git tags instead"
 fi
-
-now=$(jq -n 'now | floor')
 
 # Append when each release's lifespan ended (the next release, or now for the
 # latest), whether it's the latest, and its lifespan in hours, giving
@@ -321,7 +400,7 @@ rows=$(printf '%s\n' "$rows" | awk -F'\t' -v OFS='\t' -v now="$now" '
   function row(end, latest) { print prev, end, latest, sprintf("%.1f", (end - ts) / 3600) }
   NR > 1 { row($1, 0) }
   { prev = $0; ts = $1 }
-  END { row(now, 1) }')
+  END { row(now > ts ? now : ts, 1) }')
 n=$(count_lines "$rows")
 
 if [ "$CSV" -eq 1 ]; then

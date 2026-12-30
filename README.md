@@ -74,12 +74,18 @@ switches to tags by itself.
   doesn't expand it. `--match '*'` counts every tag.
 - The date is when an annotated tag was made, or the commit's date for a
   lightweight tag. Either can be earlier than when the version was published.
-- Two tags on the same commit can have the same date, which gives a lifespan of 0
-  hours.
+- Two tags on the same commit can have the same date, which gives the first a
+  lifespan of 0 hours. They're put in version order, with pre-releases (such as
+  `-rc1` or `-beta`) before their final version.
 - Remote tags are fetched to a temporary directory (in `TMPDIR`, or else `/tmp`),
   which is deleted on exit. It's usually under 2 MB. Hosts that don't support
   partial clone, such as kernel.org, send the tagged files too: all of git's own
   tags there take about 56 MB and 2 minutes. A narrower `--match` fetches less.
+  Plain HTTP file servers can only send the full history, which can be much bigger.
+- For a remote repository, only your global git settings apply, not those of a
+  repository that you run the script from.
+- An access token given in a web URL (`https://TOKEN@host/path`) is passed to git,
+  but not printed.
 
 Without `--tags`, the script writes nothing to disk.
 
@@ -174,6 +180,8 @@ jq-1.5rc2 │██████████████████████�
   on GitLab), not by version number. Draft releases and GitLab's upcoming releases
   are skipped; pre-releases are included. With `--tags`, the
   [tag's date](#git-tags) is used instead.
+- Releases or tags with no readable date, or dated more than 5 minutes in the
+  future, are left out. The script says how many.
 - A release's lifespan is the time from its publish date to the next release's
   publish date, in hours to one decimal place.
 - The **latest release** has no next release yet, so its lifespan is measured
